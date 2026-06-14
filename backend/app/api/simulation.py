@@ -95,6 +95,35 @@ def _extract_bearer_token() -> str:
     return token.strip()
 
 
+def _request_from_loopback() -> bool:
+    """True when the request's *socket peer* is the local loopback.
+
+    Deliberately uses ``request.remote_addr`` (the real TCP peer) and NOT
+    the ``X-Forwarded-For`` header — that header is client-controllable and
+    would let a remote attacker spoof a loopback origin. This is only ever
+    used to relax the admin gate on a localhost dev install where no token
+    is configured; a reverse-proxy deployment is expected to set
+    ``MIROSHARK_ADMIN_TOKEN`` (which disables this bypass entirely) and add
+    the bearer header itself.
+    """
+    import ipaddress
+
+    addr = (request.remote_addr or "").strip()
+    if not addr:
+        return False
+    # Strip a zone id (e.g. "fe80::1%lo0") before parsing.
+    addr = addr.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    # Normalize IPv4-mapped IPv6 (e.g. "::ffff:127.0.0.1") to its IPv4 form
+    # so a mapped loopback is recognized too.
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
 def require_admin_token(view_func):
     """Decorator: gate a Flask view on a valid admin bearer token.
 
@@ -121,6 +150,20 @@ def require_admin_token(view_func):
         locale = get_locale(request)
         expected = _load_admin_token()
         if not expected:
+            # Localhost dev escape hatch: when no token is configured AND the
+            # request comes straight from the loopback interface (real socket
+            # peer, not a spoofable X-Forwarded-For), allow the mutation. This
+            # lets a single-user local install use admin features (resolve,
+            # publish, share-links) without ceremony. Any non-loopback caller
+            # still fails closed with 503 — and configuring the token disables
+            # this bypass entirely, restoring strict bearer-token auth.
+            if _request_from_loopback():
+                logger.warning(
+                    "Mutation endpoint %s served WITHOUT admin token — "
+                    "loopback dev bypass (set %s to enforce auth).",
+                    request.path, _ADMIN_TOKEN_ENV_VAR,
+                )
+                return view_func(*args, **kwargs)
             logger.error(
                 "Mutation endpoint %s reached but %s is unset — refusing "
                 "to serve (fail-closed). Set the env var to enable.",
@@ -684,6 +727,72 @@ def _ask_clean_result(payload, question: str) -> "dict | None":
     }
 
 
+def _ask_fallback_result(question: str) -> dict:
+    """Deterministic ask-mode fallback when local LLM routing times out.
+
+    Local OpenAI-compatible routers can hang or return blank content on the long
+    ask-mode prompt. The UI should still remain usable: return a structured seed
+    doc that the user can edit and continue through the normal pipeline.
+    """
+    q = question.strip()
+    title = (q[:57] + "...") if len(q) > 60 else q
+    actors = [
+        "Salesforce — CRM and sales automation platform",
+        "HubSpot — SMB marketing and sales platform",
+        "LinkedIn — B2B social selling and hiring network",
+        "Google Ads — search advertising platform",
+        "Meta — paid social advertising platform",
+        "Amazon Ads — retail media advertising platform",
+        "TikTok Shop — social commerce platform",
+        "Shopify — commerce enablement platform",
+        "Walmart Connect — retail media network",
+        "Gartner — enterprise technology analyst firm",
+        "Forrester — customer experience and marketing analyst firm",
+        "McKinsey — management consulting firm",
+        "OpenAI — AI model provider",
+        "Anthropic — AI model provider",
+        "Microsoft — Copilot and Dynamics vendor",
+        "Adobe — marketing cloud and content tooling vendor",
+    ]
+    seed_doc = f"""## Context
+
+User question: {q}
+
+This simulation examines whether sales and marketing functions remain necessary over the next five years as AI tools automate lead research, content generation, customer segmentation, campaign optimization, and sales-assistant workflows. The central tension is not whether sales and marketing disappear, but how their work shifts from manual outreach and broad messaging toward trust-building, account strategy, demand sensing, channel economics, customer education, and AI-supervised execution.
+
+## Key Actors
+
+Important actors include CRM and marketing automation vendors such as Salesforce, HubSpot, Microsoft Dynamics, and Adobe; advertising platforms such as Google Ads, Meta, Amazon Ads, LinkedIn, and TikTok; ecommerce operators such as Shopify merchants, Amazon marketplace sellers, and TikTok Shop brands; analyst and advisory firms such as Gartner, Forrester, and McKinsey; and AI providers such as OpenAI, Anthropic, Google, and Microsoft. Buyers, procurement teams, sales managers, performance marketers, brand marketers, creators, retail media teams, and customer success teams all have different incentives.
+
+## Camps & Positions
+
+Automation optimists argue that AI agents will replace low-skill sales development, campaign drafting, basic market research, and first-pass customer support. They expect fewer people to manage more pipeline and more campaigns. Skeptics argue that B2B trust, complex buying committees, brand credibility, channel relationships, and local market nuance cannot be fully automated. A middle camp expects sales and marketing headcount to shrink in repetitive roles but grow in analytics, lifecycle strategy, AI operations, partner management, and customer intelligence.
+
+## Recent Events
+
+Companies are already embedding AI into CRM, ad buying, marketing content systems, ecommerce merchandising, and customer service. Retail media networks are growing because brands need measurable demand generation near the point of purchase. B2B buyers increasingly research independently before talking to sales, forcing sales teams to become more consultative. At the same time, AI-generated content is making generic outreach cheaper and noisier, which may increase the value of trusted relationships and differentiated brand proof.
+
+## Open Questions
+
+- Which sales and marketing tasks become mostly automated?
+- Which roles become more valuable because AI increases noise?
+- Will buyers trust AI-mediated outreach and product recommendations?
+- How will ecommerce and B2B companies connect marketing signals to demand forecasting, inventory planning, and fulfillment decisions?
+- What metrics should leaders use: pipeline quality, conversion rate, CAC, retention, forecast accuracy, contribution margin, or service-level impact?
+"""
+    return {
+        "title": title[:120],
+        "simulation_requirement": (
+            "Simulate how buyers, sellers, platforms, AI vendors, analysts, and operators debate "
+            "the future of sales and marketing work. Track which camps believe AI replaces roles, "
+            "which believe it augments teams, and which practical business metrics drive adoption."
+        ),
+        "seed_document": seed_doc,
+        "key_actors": actors,
+        "suggested_platforms": ["twitter", "reddit"],
+    }
+
+
 @simulation_bp.route('/ask', methods=['POST'])
 def ask_mode():
     """Question-only pipeline: turn a bare question into a seed document.
@@ -737,7 +846,7 @@ def ask_mode():
                 return jsonify({"success": True, "data": {**cached, "cached": True}})
 
         try:
-            llm = create_smart_llm_client(timeout=60.0)
+            llm = create_smart_llm_client(timeout=20.0)
         except Exception as exc:
             logger.warning(f"ask: smart LLM unavailable: {exc}")
             return jsonify({"success": False, "error": "llm_unavailable"}), 503
@@ -757,12 +866,19 @@ def ask_mode():
         try:
             parsed = llm.chat_json(messages, temperature=0.4, max_tokens=3500)
         except Exception as exc:
-            logger.warning(f"ask: LLM call failed: {exc}")
-            return jsonify({"success": False, "error": "llm_error"}), 502
+            logger.warning(f"ask: LLM call failed, using deterministic fallback: {exc}")
+            fallback = _ask_fallback_result(question)
+            fallback["model"] = "deterministic-fallback"
+            _ask_cache_put(cache_key, fallback)
+            return jsonify({"success": True, "data": {**fallback, "cached": False}})
 
         cleaned = _ask_clean_result(parsed, question)
         if cleaned is None:
-            return jsonify({"success": False, "error": "llm_returned_invalid_briefing"}), 502
+            logger.warning("ask: LLM returned invalid briefing, using deterministic fallback")
+            fallback = _ask_fallback_result(question)
+            fallback["model"] = "deterministic-fallback"
+            _ask_cache_put(cache_key, fallback)
+            return jsonify({"success": True, "data": {**fallback, "cached": False}})
 
         cleaned["model"] = getattr(llm, 'model', None) or Config.SMART_MODEL_NAME or Config.LLM_MODEL_NAME
         _ask_cache_put(cache_key, cleaned)

@@ -1125,9 +1125,134 @@ class ReportAgent:
     # Maximum tool calls per chat
     MAX_TOOL_CALLS_PER_CHAT = 2
 
-    # Max parallel section workers. Claude/Gemini/GPT APIs comfortably handle
-    # 5-8 parallel requests per key. OpenRouter's rate limit is well above this.
-    MAX_PARALLEL_SECTIONS = 6
+    # Max parallel section workers. With the 9router routing big prompts to a
+    # flapping/credential-less codex upstream and the only live aliases being
+    # heavy opus, 6 parallel sections triggers POOL LIMIT (429) and request
+    # timeouts. Keep this conservative until router upstreams are healthy.
+    MAX_PARALLEL_SECTIONS = 2
+
+    @staticmethod
+    def _is_section_content_usable(content: Optional[str]) -> bool:
+        """Reject empty, placeholder, error-only, and thought-leak section bodies."""
+        if not content:
+            return False
+        text = content.strip()
+        if not text:
+            return False
+        lowered = text.lower()
+        if "section generation error:" in lowered:
+            return False
+        if "no active credentials" in lowered:
+            return False
+        if "error code:" in lowered and len(text) < 600:
+            return False
+
+        # Thought-leak guard: when the ReACT loop exits with the LLM's internal
+        # planning text instead of a real section body, the content tends to be
+        # short and starts with telltale meta phrases. Reject those so the
+        # caller retries on the next attempt instead of saving garbage.
+        # Examples seen in report_3a289e6bfb96 / section_03.md:
+        #   "Final answer with no headings, English, quotes standalone..."
+        #   "Need obey higher analytical: use \"suggests\". concise."
+        if len(text) < 600:
+            head = lowered[:200]
+            thought_markers = (
+                "final answer with",
+                "final answer:",            # bare label, no body
+                "need obey",
+                "developer said",
+                "caveman says",
+                "ensure quote",
+                "no heading syntax",
+                "(response was empty)",
+            )
+            for m in thought_markers:
+                if m in head:
+                    return False
+
+        # Very short bodies or heading-only output are not usable report sections.
+        meaningful = re.sub(r"#+\s+", "", text)
+        meaningful = re.sub(r"\s+", " ", meaningful).strip()
+        if len(meaningful) < 180:
+            return False
+        return True
+
+    @staticmethod
+    def _is_low_evidence_context(context: Dict[str, Any]) -> tuple[bool, str]:
+        """Detect graphs too sparse for expensive ReACT report generation."""
+        stats = context.get('graph_statistics', {}) or {}
+        total_nodes = int(stats.get('total_nodes') or 0)
+        total_edges = int(stats.get('total_edges') or 0)
+        total_entities = int(context.get('total_entities') or 0)
+        related_facts = context.get('related_facts') or []
+
+        reasons = []
+        if total_nodes <= 3:
+            reasons.append(f"only {total_nodes} nodes")
+        if total_edges == 0:
+            reasons.append("0 edges")
+        if total_entities <= 3:
+            reasons.append(f"only {total_entities} active entities")
+        if len(related_facts) == 0:
+            reasons.append("0 related facts")
+
+        return len(reasons) >= 2, ", ".join(reasons)
+
+    def _build_low_evidence_outline(self) -> ReportOutline:
+        return ReportOutline(
+            title="Low-Evidence Simulation Report",
+            summary=(
+                "The simulation graph is too sparse for deep causal claims. This report focuses "
+                "on what the missing evidence means instead of forcing unsupported conclusions."
+            ),
+            sections=[
+                ReportSection(title="Evidence Health Check"),
+                ReportSection(title="Supported Findings and Limits"),
+                ReportSection(title="Next Simulation Fixes"),
+            ],
+        )
+
+    def _generate_low_evidence_section(self, section: ReportSection) -> str:
+        stats = (self._simulation_context or {}).get('graph_statistics', {}) or {}
+        total_nodes = int(stats.get('total_nodes') or 0)
+        total_edges = int(stats.get('total_edges') or 0)
+        total_entities = int((self._simulation_context or {}).get('total_entities') or 0)
+        related_facts = (self._simulation_context or {}).get('related_facts') or []
+        entity_types = stats.get('entity_types') or {}
+        reason = self._low_evidence_reason or "sparse graph evidence"
+
+        if section.title == "Evidence Health Check":
+            return (
+                f"This simulation entered low-evidence mode because the graph has {reason}. "
+                f"Observed graph statistics: {total_nodes} nodes, {total_edges} edges, "
+                f"{total_entities} active entities, and {len(related_facts)} related facts. "
+                f"Entity type distribution: {entity_types or 'not available'}.\n\n"
+                "This is not enough evidence for a normal deep ReACT report. Claims about hype cycles, "
+                "misinformation spread, influencer impact, trader behavior, or prediction-market dynamics "
+                "would be mostly fabricated if generated through the full report path. The correct reading "
+                "is that the simulation/extraction pipeline produced too little relational evidence to support "
+                "strong causal conclusions."
+            )
+
+        if section.title == "Supported Findings and Limits":
+            return (
+                "Supported finding: the run failed to produce a dense social reaction graph. That absence is "
+                "itself meaningful, but only as a data-quality or scenario-coverage signal. It supports narrow "
+                "claims such as: actor coverage was too small, relationship extraction found no propagation paths, "
+                "and prediction/social dynamics were not observable in graph form.\n\n"
+                "Unsupported claims: who influenced whom, whether misinformation outran corrections, whether "
+                "skeptics changed retail behavior, whether prediction-market participants repriced the token, "
+                "or whether a real hype cascade emerged. Those require posts, trades, actor-to-actor edges, or "
+                "temporal facts that this run did not provide."
+            )
+
+        return (
+            "Next fixes: rerun the simulation with more agents, richer seeded actor roles, and explicit data "
+            "capture for posts, replies, endorsements, corrections, and trades. Require minimum evidence before "
+            "deep report generation: at least several actor nodes, non-zero edges, non-zero related facts, and "
+            "visible timeline events from X/Reddit/Polymarket. If those thresholds are not met, keep using this "
+            "short low-evidence report mode instead of expensive tool-heavy ReACT generation."
+        )
     
     def __init__(
         self, 
@@ -1158,6 +1283,9 @@ class ReportAgent:
                 "Create it via GraphToolsService(storage=...) and pass it in."
             )
         self.graph_tools = graph_tools
+        self._simulation_context: Dict[str, Any] = {}
+        self._low_evidence_mode = False
+        self._low_evidence_reason = ""
         
         # Tool definitions
         self.tools = self._define_tools()
@@ -1922,8 +2050,18 @@ class ReportAgent:
                 "LEFT JOIN user u ON t.user_id = u.user_id ORDER BY t.rowid"
             ).fetchall()
             if trades:
-                lines.append(f"\n**Trade History** ({len(trades)} trades):")
-                for t in trades:
+                # Cap the trade history fed into the ReACT context. Dumping all
+                # trades (100+) bloats every section prompt to ~10k chars, which
+                # on the heavy opus aliases pushes calls past the request timeout.
+                # The full ledger adds little analytical value over a recent slice.
+                MAX_TRADES_IN_CONTEXT = 15
+                lines.append(f"\n**Trade History** ({len(trades)} trades total):")
+                shown = trades[-MAX_TRADES_IN_CONTEXT:]
+                if len(trades) > MAX_TRADES_IN_CONTEXT:
+                    lines.append(
+                        f"  (showing last {MAX_TRADES_IN_CONTEXT} of {len(trades)})"
+                    )
+                for t in shown:
                     agent = t['user_name'] or f"Agent_{t['user_id']}"
                     side = t['side'].upper()
                     lines.append(
@@ -2062,6 +2200,15 @@ class ReportAgent:
             graph_id=self.graph_id,
             simulation_requirement=self.simulation_requirement
         )
+        self._simulation_context = context
+        self._low_evidence_mode, self._low_evidence_reason = self._is_low_evidence_context(context)
+        if self._low_evidence_mode:
+            logger.warning(
+                f"Low-evidence report mode enabled for {self.simulation_id}: {self._low_evidence_reason}"
+            )
+            if progress_callback:
+                progress_callback("planning", 100, "Low-evidence graph detected; using short report mode")
+            return self._build_low_evidence_outline()
         
         if progress_callback:
             progress_callback("planning", 30, "Generating report outline...")
@@ -2657,19 +2804,35 @@ class ReportAgent:
             def _generate_one(idx: int, section: ReportSection) -> tuple[int, str, str]:
                 """Runs in a worker thread. Returns (idx, title, content)."""
                 section_num = idx + 1
-                try:
-                    content = self._generate_section_react(
-                        section=section,
-                        outline=outline,
-                        previous_sections=[],  # parallel: sections don't see each other
-                        progress_callback=None,  # per-section granular progress lost in parallel; overall reported below
-                        section_index=section_num,
-                    )
-                except Exception as e:
-                    logger.error(f"Section {section_num} ({section.title}) failed: {e}")
-                    content = (
-                        f"*(Section generation error: {e})*"
-                    )
+                last_error = None
+                content = ""
+                for attempt in range(1, 3):
+                    try:
+                        if self._low_evidence_mode:
+                            content = self._generate_low_evidence_section(section)
+                        else:
+                            content = self._generate_section_react(
+                                section=section,
+                                outline=outline,
+                                previous_sections=[],  # parallel: sections don't see each other
+                                progress_callback=None,  # per-section granular progress lost in parallel; overall reported below
+                                section_index=section_num,
+                            )
+                        if self._is_section_content_usable(content):
+                            return (idx, section.title, content)
+                        last_error = ValueError(
+                            f"Section content unusable on attempt {attempt}: too short, empty, or placeholder"
+                        )
+                        logger.warning(
+                            f"Section {section_num} ({section.title}) unusable on attempt {attempt}; retrying"
+                        )
+                    except Exception as e:
+                        last_error = e
+                        logger.error(
+                            f"Section {section_num} ({section.title}) failed on attempt {attempt}: {e}"
+                        )
+
+                content = f"*(Section generation error: {last_error})*"
                 return (idx, section.title, content)
 
             if progress_callback:
@@ -2739,7 +2902,9 @@ class ReportAgent:
                 completed_sections=completed_section_titles
             )
 
-            synthesis = self._generate_synthesis(generated_sections, outline)
+            synthesis = ""
+            if not self._low_evidence_mode:
+                synthesis = self._generate_synthesis(generated_sections, outline)
             if synthesis:
                 # Append synthesis to the last section's content (which should be the synthesis section)
                 last_section = outline.sections[-1]
@@ -2747,6 +2912,17 @@ class ReportAgent:
                 # Re-save the last section
                 ReportManager.save_section(report_id, len(outline.sections), last_section)
                 generated_sections[-1] = f"## {last_section.title}\n\n{last_section.content}"
+
+            # Quality gate: if any section is still unusable after retries, fail the report.
+            invalid_sections = []
+            for idx, section in enumerate(outline.sections, start=1):
+                if not self._is_section_content_usable(section.content):
+                    invalid_sections.append(f"Section {idx}: {section.title}")
+
+            if invalid_sections:
+                raise ValueError(
+                    "Report quality gate failed; unusable sections: " + ", ".join(invalid_sections)
+                )
 
             # Phase 3: Assemble complete report
             if progress_callback:

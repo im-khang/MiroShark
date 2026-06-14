@@ -75,7 +75,7 @@ def create_llm_client(
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
     model: Optional[str] = None,
-    timeout: float = 300.0
+    timeout: float = 120.0
 ) -> "LLMClient | ClaudeCodeClient":
     """
     Factory: returns ClaudeCodeClient when LLM_PROVIDER=claude-code,
@@ -87,7 +87,7 @@ def create_llm_client(
     return LLMClient(api_key=api_key, base_url=base_url, model=model, timeout=timeout)
 
 
-def create_smart_llm_client(timeout: float = 300.0) -> "LLMClient | ClaudeCodeClient":
+def create_smart_llm_client(timeout: float = 120.0) -> "LLMClient | ClaudeCodeClient":
     """
     Factory for intelligence-sensitive workflows (reports, ontology, graph reasoning).
     Uses SMART_* config when set, otherwise falls back to the default LLM client.
@@ -133,7 +133,7 @@ class LLMClient:
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         model: Optional[str] = None,
-        timeout: float = 300.0
+        timeout: float = 120.0
     ):
         self.api_key = api_key or Config.LLM_API_KEY
         self.base_url = base_url or Config.LLM_BASE_URL
@@ -157,9 +157,34 @@ class LLMClient:
         # Ollama context window size — prevents prompt truncation.
         self._num_ctx = int(os.environ.get('OLLAMA_NUM_CTX', '8192'))
 
+    @staticmethod
+    def _clean_json_response(content: str) -> str:
+        """Strip SSE artifacts, markdown fences, and whitespace from LLM output.
+
+        Some local OpenAI-compatible gateways append ``data: [DONE]`` to
+        non-stream responses, breaking ``json.loads()``.  This method strips
+        known SSE markers, ``<think>`` blocks, and markdown fences so the
+        downstream parser only sees the JSON payload.
+        """
+        out = content.strip()
+        # Strip trailing SSE markers that leak into non-stream responses.
+        out = re.sub(r'\n?data:\s*\[DONE\]\s*$', '', out, flags=re.IGNORECASE)
+        out = re.sub(r'\n?data:\s*\[DONE\].*$', '', out, flags=re.IGNORECASE)
+        # Strip thinking/reasoning blocks.
+        out = re.sub(r'<think>[\s\S]*?</think>', '', out).strip()
+        # Strip markdown code fences.
+        out = re.sub(r'^```(?:json)?\s*\n?', '', out, flags=re.IGNORECASE)
+        out = re.sub(r'\n?```\s*$', '', out)
+        return out.strip()
+
     def _is_ollama(self) -> bool:
         """Check if we're talking to an Ollama server."""
         return '11434' in (self.base_url or '')
+
+    def _json_mode_is_unreliable(self) -> bool:
+        """Return True for local routers known to mishandle response_format."""
+        base = self.base_url or ''
+        return '20128' in base or os.environ.get('MIROSHARK_DISABLE_JSON_RESPONSE_FORMAT', '').lower() == 'true'
 
     def _supports_anthropic_prompt_cache(self) -> bool:
         """Return True when the configured model is Claude-family and cache flag is on.
@@ -360,6 +385,19 @@ class LLMClient:
                 extra["reasoning"] = {"enabled": False}
             kwargs["extra_body"] = extra
 
+        # Disable chain-of-thought on reasoning-capable gateways.
+        # Applies to OpenRouter (handled above) and the local 20128 router.
+        # Without this, reasoning models (e.g. deepseek-v4-flash) burn their
+        # entire token budget on hidden CoT and return zero content before the
+        # gateway's 30s first-byte reset — the exact hang seen in profile gen.
+        if (Config.LLM_DISABLE_REASONING and not self._is_ollama()
+                and 'openrouter' not in (self.base_url or '')
+                and '20128' in (self.base_url or '')):
+            extra = kwargs.get("extra_body", {})
+            extra["reasoning"] = {"enabled": False}
+            extra["reasoning_effort"] = "none"
+            kwargs["extra_body"] = extra
+
         t0 = time.perf_counter()
         try:
             response = self.client.chat.completions.create(**kwargs)
@@ -398,23 +436,44 @@ class LLMClient:
         Returns:
             Parsed JSON object
         """
-        response = self.chat(
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"}
-        )
-        # chat() returns None on an empty/null-content response — surface a
-        # clear error rather than crashing on None.strip().
-        if response is None:
-            raise ValueError("LLM returned an empty response")
-        # Clean up markdown code block markers
-        cleaned_response = response.strip()
-        cleaned_response = re.sub(r'^```(?:json)?\s*\n?', '', cleaned_response, flags=re.IGNORECASE)
-        cleaned_response = re.sub(r'\n?```\s*$', '', cleaned_response)
-        cleaned_response = cleaned_response.strip()
+        # Some OpenAI-compatible gateways are OpenAI-shaped but not fully
+        # OpenAI-compatible. Two common breakages seen in local routers:
+        # 1) `response_format={"type":"json_object"}` yields an empty content
+        #    string even when the same prompt works without response_format.
+        # 2) Non-stream responses can be contaminated with a trailing SSE marker
+        #    such as `data: [DONE]`.
+        # Prefer JSON mode, but fall back to prompt-only JSON if the gateway
+        # returns empty/invalid content. This keeps MiroShark usable with local
+        # routers while preserving strict JSON parsing for normal providers.
+        attempts = []
+        if self._json_mode_is_unreliable():
+            # Local router can return intermittent blank content; retry prompt-only.
+            attempts.extend([(None, "prompt-only-1"), (None, "prompt-only-2")])
+        else:
+            attempts.append(({"type": "json_object"}, "json_object"))
+            attempts.append((None, "prompt-only"))
 
-        try:
-            return json.loads(cleaned_response)
-        except json.JSONDecodeError:
-            raise ValueError(f"Invalid JSON format returned by LLM: {cleaned_response}")
+        parse_errors = []
+        for attempt_idx, (fmt, label) in enumerate(attempts):
+            response = self.chat(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format=fmt,
+            )
+
+            if response is None:
+                parse_errors.append(f"{label}: LLM returned an empty response")
+                continue
+
+            cleaned_response = self._clean_json_response(response)
+            if not cleaned_response:
+                parse_errors.append(f"{label}: LLM returned blank JSON content")
+                continue
+
+            try:
+                return json.loads(cleaned_response)
+            except json.JSONDecodeError as exc:
+                parse_errors.append(f"{label}: {exc}: {cleaned_response[:500]}")
+
+        raise ValueError("Invalid JSON format returned by LLM: " + " | ".join(parse_errors))
