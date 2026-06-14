@@ -3,10 +3,17 @@ Ontology generation service
 Interface 1: Analyze text content to generate entity and relationship type definitions suitable for social simulation
 """
 
+import logging
+import os
+import queue
+import threading
 from typing import Dict, Any, List, Optional
 from ..prompts import get_prompt
 from ..utils.i18n import get_active_locale
 from ..utils.llm_client import LLMClient, create_smart_llm_client
+
+
+logger = logging.getLogger('miroshark.ontology')
 
 
 class OntologyGenerator:
@@ -50,17 +57,96 @@ class OntologyGenerator:
             {"role": "user", "content": user_message}
         ]
 
-        # Call LLM (8K tokens to avoid truncation with verbose/thinking models)
-        result = self.llm_client.chat_json(
-            messages=messages,
-            temperature=0.3,
-            max_tokens=8192
-        )
+        # Call LLM. Ontology schema is small; 2048 output tokens is enough.
+        # Larger caps make local/router-backed reasoning models stall for minutes.
+        llm_timeout = float(os.environ.get('ONTOLOGY_LLM_TIMEOUT_SECONDS', '60'))
+        result_queue: queue.Queue = queue.Queue()
+        def _call() -> None:
+            try:
+                result_queue.put(self.llm_client.chat_json(
+                    messages=messages,
+                    temperature=0.3,
+                    max_tokens=2048,
+                ))
+            except Exception as exc:
+                result_queue.put(exc)
+        t = threading.Thread(target=_call, daemon=True)
+        t.start()
+        try:
+            result = result_queue.get(timeout=llm_timeout)
+        except queue.Empty:
+            logger.warning(
+                "Ontology LLM timed out after %.1fs; using deterministic fallback",
+                llm_timeout,
+            )
+            result = self._fallback_ontology(document_texts, simulation_requirement)
+        if isinstance(result, Exception):
+            logger.warning("Ontology LLM call failed: %s; using deterministic fallback", result)
+            result = self._fallback_ontology(document_texts, simulation_requirement)
 
         # Validate and post-process
         result = self._validate_and_process(result)
 
         return result
+
+    @staticmethod
+    def _fallback_ontology(document_texts: List[str], simulation_requirement: str) -> Dict[str, Any]:
+        """Deterministic fallback when the LLM times out or fails.
+
+        Generates a minimal but usable ontology from obvious entities in the
+        prompt so the pipeline can continue instead of stalling.
+        """
+        combined = " ".join(document_texts).lower()
+        entity_types: List[Dict[str, Any]] = []
+
+        def _add(name: str, description: str, examples: List[str]) -> None:
+            entity_types.append({
+                "name": name,
+                "description": description,
+                "attributes": [
+                    {"name": "name", "type": "text", "description": f"Name of the {name.lower()}"},
+                ],
+                "examples": examples,
+            })
+
+        _add("Person", "An individual person relevant to the scenario.", [])
+        _add("Organization", "An organization or institution relevant to the scenario.", [])
+
+        keywords_entities = {
+            "university": ("University", "A university or academic institution.", ["university", "college", "school"]),
+            "student": ("Student", "A student at an educational institution.", ["student", "alumni"]),
+            "government": ("Government", "A government body or official.", ["government", "agency", "official"]),
+            "company": ("Company", "A company or business entity.", ["company", "startup", "firm"]),
+            "media": ("Media", "A media outlet or journalist.", ["media", "journalist", "reporter"]),
+        }
+        added_names = {e["name"] for e in entity_types}
+        for keyword, (name, desc, exs) in keywords_entities.items():
+            if keyword in combined and name not in added_names:
+                _add(name, desc, exs)
+
+        edge_types = [
+            {
+                "name": "MENTIONS",
+                "description": "Entity is mentioned or discussed in relation to another.",
+                "attributes": [],
+                "source_targets": [
+                    {"source": src, "target": tgt}
+                    for src in ["Person", "Organization"]
+                    for tgt in ["Person", "Organization"]
+                    if src in added_names or src in {e["name"] for e in entity_types}
+                    if tgt in added_names or tgt in {e["name"] for e in entity_types}
+                    if src != tgt
+                ],
+            }
+        ]
+
+        return {
+            "entity_types": entity_types,
+            "edge_types": [e for e in edge_types if e["source_targets"]],
+            "analysis_summary": (
+                f"Deterministic fallback ontology for: {simulation_requirement[:120]}"
+            ),
+        }
 
     # Maximum text length sent to LLM (20,000 characters)
     # Most signal is in the first portion; reducing from 50K cuts inference

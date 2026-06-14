@@ -1,14 +1,19 @@
-# Frontend files (not needed for backend-only Railway deployment)
-frontend/
-node_modules/
-package.json
-package-lock.json
-*.log
+# Docker secrets / env
 .env
 .env.local
+
+# Python artifacts
 __pycache__/
 *.pyc
 .venv/
 .pytest_cache/
+
+# Git / IDE
 .git/
 .gitignore
+
+# Node artifacts (reinstall inside image for reproducibility)
+node_modules/
+
+# Logs / temp
+*.log

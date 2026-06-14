@@ -672,34 +672,25 @@ class WonderwallProfileGenerator:
                     {"role": "system", "content": self._get_system_prompt(is_individual)},
                     {"role": "user", "content": prompt}
                 ]
-                content = self.llm.chat(
+                # Use chat_json() rather than chat(response_format=...) directly.
+                # chat_json knows which gateways mishandle response_format
+                # (e.g. the local 20128 router returns blank content under
+                # JSON mode) and automatically falls back to prompt-only JSON,
+                # strips SSE / <think> artifacts, and parses. This avoids the
+                # empty-content-from-JSON-mode trap that previously forced 3
+                # slow retries per entity into rule-based fallback.
+                result = self.llm.chat_json(
                     messages=messages,
                     temperature=0.7 - (attempt * 0.1),
-                    response_format={"type": "json_object"},
                 )
 
-                # Try to parse JSON
-                try:
-                    result = json.loads(content)
+                # Validate required fields
+                if "bio" not in result or not result["bio"]:
+                    result["bio"] = entity_summary[:200] if entity_summary else f"{entity_type}: {entity_name}"
+                if "persona" not in result or not result["persona"]:
+                    result["persona"] = entity_summary or f"{entity_name} is a {entity_type}."
 
-                    # Validate required fields
-                    if "bio" not in result or not result["bio"]:
-                        result["bio"] = entity_summary[:200] if entity_summary else f"{entity_type}: {entity_name}"
-                    if "persona" not in result or not result["persona"]:
-                        result["persona"] = entity_summary or f"{entity_name} is a {entity_type}."
-
-                    return result
-
-                except json.JSONDecodeError as je:
-                    logger.warning(f"JSON parsing failed (attempt {attempt+1}): {str(je)[:80]}")
-
-                    # Try to fix JSON
-                    result = self._try_fix_json(content, entity_name, entity_type, entity_summary)
-                    if result.get("_fixed"):
-                        del result["_fixed"]
-                        return result
-
-                    last_error = je
+                return result
 
             except Exception as e:
                 logger.warning(f"LLM call failed (attempt {attempt+1}): {str(e)[:80]}")

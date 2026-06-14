@@ -2,6 +2,7 @@ services:
   neo4j:
     image: neo4j:5.15-community
     container_name: miroshark-neo4j
+    command: ["neo4j", "console"]
     environment:
       - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD:?NEO4J_PASSWORD must be set in .env}
     ports:
@@ -21,7 +22,10 @@ services:
     restart: unless-stopped
 
   miroshark:
-    image: ghcr.io/aaronjmars/miroshark:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: miroshark-local:latest
     # Mirror image (replace the address above if pulling is slow)
     # image: ghcr.nju.edu.cn/aaronjmars/miroshark:latest
     container_name: miroshark

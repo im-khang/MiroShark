@@ -43,7 +43,7 @@ def main():
     debug = Config.DEBUG
     
     # Start server
-    app.run(host=host, port=port, debug=debug, threaded=True)
+    app.run(host=host, port=port, debug=debug, threaded=True, use_reloader=False)
 
 
 if __name__ == '__main__':
